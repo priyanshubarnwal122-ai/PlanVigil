@@ -95,7 +95,7 @@ async def run_end_to_end_immune_demo() -> dict:
         }
     )
 
-    inoc_result = await inoculator.check_and_inoculate("cluster_b", None, probe_b_prodrome)
+    inoc_result = await inoculator.check_and_inoculate("cluster_b", probe_b_prodrome)
     console.print(
         f"[bold cyan]Inoculation Status:[/bold cyan] inoculated={inoc_result['inoculated']} "
         f"(Planner Cost: {inoc_result['cost_before']} -> {inoc_result['cost_after']})\n"

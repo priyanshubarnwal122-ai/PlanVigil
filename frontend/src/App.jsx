@@ -253,6 +253,14 @@ export default function App() {
         >
           <Activity size={15} /> 6. Run 10-Scenario Benchmark
         </button>
+
+        <button
+          className="btn btn-primary"
+          disabled={!!busyStep}
+          onClick={() => triggerAction("s7", "/api/demo/step7-context-gate", "Step 7: Test Context-Aware Schema Gate")}
+        >
+          <Shield size={15} /> 7. Test Schema Gate
+        </button>
       </div>
 
       <div className="banner">{busyStep ? `⏳ ${banner}` : `✅ ${banner}`}</div>
@@ -555,12 +563,31 @@ export default function App() {
             <span className="pill shared">{traces.length} Traces Logged</span>
           </div>
 
-          {antibodies.length > 0 ? (
-            <div className="antibody-box">
-              <strong className="text-purple">Promoted Sanitized Antibody (Zero Tenant Literals):</strong>
-              <pre>{antibodies[antibodies.length - 1].compact_memory}</pre>
-            </div>
-          ) : (
+          {antibodies.length > 0 ? (() => {
+  const ab = antibodies[antibodies.length - 1];
+  return (
+    <div className="antibody-box">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+        <strong className="text-purple">7-Field Context-Aware Antibody ({ab.ast_hash})</strong>
+        <span className={`badge ${ab.status === "QUARANTINED" ? "badge-PLAN_FLIP_CLIFF" : "badge-HEALTHY"}`}>
+          {ab.status || "ACTIVE"} • Conf {Math.round((ab.confidence_score || 0.75) * 100)}%
+        </span>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, fontSize: "0.75rem", marginBottom: 8 }}>
+        <div><span style={{ color: "#94a3b8" }}>1. Query Hash:</span> <code>{ab.ast_hash}</code></div>
+        <div><span style={{ color: "#94a3b8" }}>2. Schema Hash:</span> <code>{ab.schema_hash}</code></div>
+        <div><span style={{ color: "#94a3b8" }}>3. Scale / Skew:</span> {ab.scale_tier} (&ge;{ab.min_rows_required} rows, &ge;{ab.trigger_skew_threshold}x)</div>
+        <div><span style={{ color: "#94a3b8" }}>4. Root Cause:</span> <span className="text-cyan">{ab.root_cause_class}</span></div>
+        <div><span style={{ color: "#94a3b8" }}>6. Improvement:</span> <span className="text-green">{ab.verified_speedup_x}x ({ab.cost_drop_pct}% cost drop)</span></div>
+        <div><span style={{ color: "#94a3b8" }}>7. Rollback Tripwire:</span> cost &gt; {Math.round((ab.max_allowed_cost_ratio || 0.9) * 100)}%</div>
+      </div>
+      <div style={{ fontSize: "0.74rem", color: "#94a3b8" }}>
+        Confirmed Clusters: <strong className="text-green">{(ab.confirmed_clusters || []).join(", ")}</strong>
+      </div>
+      <pre>{ab.compact_memory}</pre>
+    </div>
+  );
+})() : (
             <div className="antibody-box">
               <span style={{ fontSize: "0.82rem", color: "#c4b5fd" }}>
                 No shared antibodies promoted yet. Run Step 1 & Step 2 or a Custom Query to distill an antibody.

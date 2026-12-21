@@ -10,7 +10,9 @@ from rich.console import Console
 from rich.table import Table
 
 import db_runtime as dbr
-from phase2.agents import normalize_sql_ast
+from db_runtime import inject_correlated_wave_db, simulate_schema_drift_db
+from phase2.agents import InoculatorAgent, SentinelAgent, normalize_sql_ast
+from phase2.meko_bridge import MekoImmuneBridge
 
 console = Console()
 
@@ -84,7 +86,7 @@ def main() -> None:
     # DCHECK-07: Phase 3 governance report passed all 3 invariants
     gov_path = pathlib.Path("phase3_governance_report.json")
     gov = json.loads(gov_path.read_text(encoding="utf-8")) if gov_path.exists() else {}
-    gov_ok = bool(gov.get("all_passed")) and len(gov.get("checks", [])) == 3
+    gov_ok = bool(gov.get("all_passed")) and len(gov.get("checks", [])) == 4
     checks.append(_check("DCHECK-07", "Governance & Autoimmune Guards", gov_ok, f"all_passed={gov.get('all_passed')}"))
 
     # DCHECK-08: Phase 3 10-scenario benchmark report meets targets
@@ -112,7 +114,72 @@ def main() -> None:
     dist_ok = (pathlib.Path("frontend/dist/index.html")).exists()
     checks.append(_check("DCHECK-10", "React Frontend Production Build", dist_ok, "frontend/dist/index.html present" if dist_ok else "Run npm run build"))
 
-    table = Table(title="PlanVigil ContextCon Goal Verification Gate (DCHECK-01..DCHECK-10)")
+    # DCHECK-11: Context-Aware Schema Fingerprint Gate
+    async def _dcheck_11() -> dict[str, str | bool]:
+        dbr.reset_cluster_db("cluster_b")
+        dbr.simulate_schema_drift_db("cluster_b", "orders")
+        dbr.inject_correlated_wave_db("cluster_b", 3000, run_analyze=False)
+        bridge = MekoImmuneBridge()
+        sentinel = SentinelAgent(bridge)
+        inoculator = InoculatorAgent(bridge)
+        drift_probe = await sentinel.inspect("cluster_b")
+        gate_res = await inoculator.check_and_inoculate("cluster_b", drift_probe)
+        return _check(
+            "DCHECK-11",
+            "Context-Aware Schema Fingerprint Gate",
+            gate_res.get("gate_blocked") == "SCHEMA_MISMATCH",
+            gate_res.get("reason", "Schema mismatch blocked"),
+        )
+
+    # DCHECK-12: Antibody Confidence Reinforcement & Quarantine Lifecycle
+    async def _dcheck_12() -> dict[str, str | bool]:
+        bridge = MekoImmuneBridge()
+        # Promote a test antibody
+        test_ab = {
+            "ast_hash": "test_hash_1234",
+            "normalized_sql": "SELECT ... FROM orders WHERE ...",
+            "table_name": "orders",
+            "schema_hash": "abcd1234",
+            "correlated_columns": ["tenant_id", "region_code", "status"],
+            "min_rows_required": 10000,
+            "trigger_skew_threshold": 5.0,
+            "root_cause_class": "CORRELATED_PREDICATE_SKEW",
+            "cure_sql": "CREATE INDEX IF NOT EXISTS idx_test ON orders (tenant_id); ANALYZE;",
+            "verified_speedup_x": 45.0,
+            "confidence_score": 0.75,
+            "confirmed_clusters": ["cluster_a"],
+            "max_allowed_cost_ratio": 0.90,
+            "status": "ACTIVE",
+        }
+        await bridge.promote_antibody(test_ab)
+
+        # Reinforce confidence on success
+        updated = await bridge.update_antibody_confidence("test_hash_1234", "cluster_b", succeeded=True, cost_drop_pct=45.0)
+        reinforced_ok = (
+            updated is not None
+            and updated["confidence_score"] >= 0.90
+            and "cluster_b" in updated["confirmed_clusters"]
+        )
+
+        # Quarantine on failure
+        await bridge.update_antibody_confidence("test_hash_1234", "cluster_b", succeeded=False)
+        quarantined_ok = updated is not None and updated["status"] == "QUARANTINED"
+
+        return _check(
+            "DCHECK-12",
+            "Cross-Fleet Confidence & Quarantine Lifecycle",
+            reinforced_ok and quarantined_ok,
+            "Verified confidence boost on confirmation & QUARANTINED on rollback",
+        )
+
+    import asyncio
+
+    dcheck_11 = asyncio.run(_dcheck_11())
+    dcheck_12 = asyncio.run(_dcheck_12())
+    checks.append(dcheck_11)
+    checks.append(dcheck_12)
+
+    table = Table(title="PlanVigil ContextCon Goal Verification Gate (DCHECK-01..DCHECK-12)")
     table.add_column("ID", style="bold cyan")
     table.add_column("Check", style="bold white")
     table.add_column("Status", style="bold")

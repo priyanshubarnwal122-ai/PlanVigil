@@ -39,7 +39,7 @@ def _extract_uuid(text: str) -> str | None:
 
 
 class MekoImmuneBridge:
-    """3-Tier Meko MCP Memory & Trace Spine with real conversation_create -> memory_add sync."""
+    """3-Tier Meko MCP Memory Spine with 7-Field Context-Aware Antibodies & Confidence Lifecycle."""
 
     def __init__(self) -> None:
         self.url = os.getenv("MEKO_MCP_URL", "https://mcp.mekodata.ai/mcp")
@@ -91,7 +91,6 @@ class MekoImmuneBridge:
             return "LOCAL_MIRROR_NO_KEY"
 
         try:
-            # Step 1: Discover datapack UUIDs once
             if not self._datapack_ids:
                 async with httpx.AsyncClient(headers=self._headers(), timeout=20.0) as client:
                     async with streamable_http_client(self.url, http_client=client) as streams:
@@ -103,7 +102,6 @@ class MekoImmuneBridge:
 
             dp_id = self._datapack_ids.get(target_dp)
 
-            # Step 2: Open datapack-scoped MCP session and create/reuse conversation_id
             async with httpx.AsyncClient(headers=self._headers(dp_id), timeout=20.0) as client:
                 async with streamable_http_client(self.url, http_client=client) as streams:
                     async with ClientSession(streams[0], streams[1]) as session:
@@ -228,30 +226,122 @@ class MekoImmuneBridge:
             },
         )
 
-    async def promote_antibody(self, antibody: dict[str, Any]) -> str:
-        self._local_store[self.dp_shared].append(antibody)
-        compact_memory = (
-            f"ANTIBODY[{antibody['ast_hash']}]: table={antibody['table_name']} "
-            f"columns={','.join(antibody['correlated_columns'])} "
-            f"trigger_skew>={antibody['trigger_skew_threshold']}x "
-            f"cure_sql=\"{antibody['cure_sql']}\" "
-            f"verified_speedup={antibody['verified_speedup_x']}x"
+    @staticmethod
+    def format_antibody_memory(ab: dict[str, Any]) -> str:
+        """Render the 7-field Context-Aware Antibody into a compact ~175-token Meko memory string."""
+        return (
+            f"ANTIBODY[{ab['ast_hash']}] status={ab.get('status', 'ACTIVE')} "
+            f"conf={ab.get('confidence_score', 0.75):.2f} confirmed={','.join(ab.get('confirmed_clusters', []))} | "
+            f"schema={ab.get('schema_hash', 'any')} table={ab['table_name']} "
+            f"cols={','.join(ab['correlated_columns'])} min_rows={ab.get('min_rows_required', 10000)} "
+            f"skew>={ab['trigger_skew_threshold']}x | cause={ab.get('root_cause_class', 'CORRELATED_PREDICATE_SKEW')} "
+            f"cure=\"{ab['cure_sql']}\" | speedup={ab['verified_speedup_x']}x "
+            f"rollback_if_cost_ratio>={ab.get('max_allowed_cost_ratio', 0.90)}"
         )
+
+    async def promote_antibody(self, antibody: dict[str, Any]) -> str:
+        antibody.setdefault("status", "ACTIVE")
+        antibody.setdefault("confidence_score", 0.75)
+        antibody.setdefault("confirmed_clusters", ["cluster_a"])
+        antibody.setdefault("min_rows_required", 10000)
+        antibody.setdefault("max_allowed_cost_ratio", 0.90)
+        antibody.setdefault("root_cause_class", "CORRELATED_PREDICATE_SKEW")
+
+        compact_memory = self.format_antibody_memory(antibody)
+        antibody["compact_memory"] = compact_memory
+
+        # Replace existing entry for same ast_hash or append
+        self._local_store[self.dp_shared] = [
+            ab for ab in self._local_store[self.dp_shared] if ab["ast_hash"] != antibody["ast_hash"]
+        ]
+        self._local_store[self.dp_shared].append(antibody)
+
         sync_status = await self._write_meko_memory(self.dp_shared, compact_memory, promote=True)
         self.record_trace(
             agent="SanitizerAgent",
             cluster="cluster_a",
-            action="PROMOTE_SHARED_ANTIBODY",
+            action="PROMOTE_CONTEXT_AWARE_ANTIBODY",
             datapack_accessed=self.dp_shared,
             blocked_datapacks=[self.dp_cluster_b],
             detail={
                 "ast_hash": antibody["ast_hash"],
-                "cure_sql": antibody["cure_sql"],
+                "schema_hash": antibody.get("schema_hash"),
+                "root_cause_class": antibody["root_cause_class"],
+                "confidence_score": antibody["confidence_score"],
                 "token_estimate": len(compact_memory.split()) * 2,
                 "meko_status": sync_status,
             },
         )
         return compact_memory
+
+    async def update_antibody_confidence(
+        self,
+        ast_hash: str,
+        cluster_name: str,
+        succeeded: bool,
+        cost_drop_pct: float = 0.0,
+    ) -> dict[str, Any] | None:
+        """Reinforce antibody confidence across confirmed clusters, or quarantine on autoimmune rollback."""
+        target_ab = next(
+            (ab for ab in reversed(self._local_store[self.dp_shared]) if ab["ast_hash"] == ast_hash),
+            None,
+        )
+        if not target_ab:
+            return None
+
+        forbidden_dp = self.dp_cluster_a if cluster_name == "cluster_b" else self.dp_cluster_b
+
+        if succeeded:
+            target_ab["confidence_score"] = min(0.99, round(float(target_ab.get("confidence_score", 0.75)) + 0.20, 2))
+            confirmed = list(target_ab.get("confirmed_clusters", []))
+            if cluster_name not in confirmed:
+                confirmed.append(cluster_name)
+            target_ab["confirmed_clusters"] = confirmed
+            target_ab["compact_memory"] = self.format_antibody_memory(target_ab)
+
+            sync_status = await self._write_meko_memory(
+                self.dp_shared,
+                f"REINFORCE[{ast_hash}] confirmed_by={cluster_name} new_conf={target_ab['confidence_score']:.2f} cost_drop={cost_drop_pct}%",
+                promote=True,
+            )
+            self.record_trace(
+                agent="InoculatorAgent",
+                cluster=cluster_name,
+                action="REINFORCE_ANTIBODY_CONFIDENCE",
+                datapack_accessed=self.dp_shared,
+                blocked_datapacks=[forbidden_dp],
+                detail={
+                    "ast_hash": ast_hash,
+                    "new_confidence": target_ab["confidence_score"],
+                    "confirmed_clusters": confirmed,
+                    "cost_drop_pct": cost_drop_pct,
+                    "meko_status": sync_status,
+                },
+            )
+        else:
+            target_ab["confidence_score"] = max(0.05, round(float(target_ab.get("confidence_score", 0.75)) - 0.40, 2))
+            target_ab["status"] = "QUARANTINED"
+            target_ab["compact_memory"] = self.format_antibody_memory(target_ab)
+
+            sync_status = await self._write_meko_memory(
+                self.dp_shared,
+                f"QUARANTINE[{ast_hash}] tripped_by={cluster_name} status=QUARANTINED conf={target_ab['confidence_score']:.2f}",
+                promote=True,
+            )
+            self.record_trace(
+                agent="AutoimmuneSafetyGuard",
+                cluster=cluster_name,
+                action="QUARANTINED_FAULTY_ANTIBODY",
+                datapack_accessed=self.dp_shared,
+                blocked_datapacks=[forbidden_dp],
+                detail={
+                    "ast_hash": ast_hash,
+                    "status": "QUARANTINED",
+                    "new_confidence": target_ab["confidence_score"],
+                    "meko_status": sync_status,
+                },
+            )
+        return target_ab
 
     async def search_shared_antibodies(self, requesting_cluster: str, ast_hash: str) -> dict[str, Any] | None:
         forbidden_dp = self.dp_cluster_a if requesting_cluster == "cluster_b" else self.dp_cluster_b
@@ -270,6 +360,7 @@ class MekoImmuneBridge:
             detail={
                 "ast_hash": ast_hash,
                 "antibody_found": matched is not None,
+                "antibody_status": matched.get("status") if matched else None,
                 "privacy_enforced": f"Denied read access to {forbidden_dp}",
                 "meko_search_status": cloud_hit,
             },

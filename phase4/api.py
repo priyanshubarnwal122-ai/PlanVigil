@@ -18,6 +18,7 @@ from db_runtime import (
     inject_correlated_wave_db,
     probe_query_db,
     reset_cluster_db,
+    simulate_schema_drift_db,
 )
 from phase1.chaos_lab import (
     TARGET_QUERY,
@@ -300,15 +301,15 @@ async def step1_outbreak_a() -> dict[str, Any]:
     if USE_POSTGRES:
         with psycopg.connect(DSN_A, autocommit=True) as conn_a:
             inject_correlated_wave(conn_a, 3000, run_analyze=False)
-            p1 = await orchestrator.sentinel.inspect("cluster_a", conn_a)
+            p1 = await orchestrator.sentinel.inspect("cluster_a")
             orchestrator._record_point("cluster_a", "+3k Prodrome", p1)
 
             inject_correlated_wave(conn_a, 15000, run_analyze=False)
-            p2 = await orchestrator.sentinel.inspect("cluster_a", conn_a)
+            p2 = await orchestrator.sentinel.inspect("cluster_a")
             orchestrator._record_point("cluster_a", "+18k Drift", p2)
 
             inject_correlated_wave(conn_a, 40000, run_analyze=True)
-            p3 = await orchestrator.sentinel.inspect("cluster_a", conn_a)
+            p3 = await orchestrator.sentinel.inspect("cluster_a")
             orchestrator._record_point("cluster_a", "+58k Plan Flip", p3)
     else:
         inject_correlated_wave_db("cluster_a", 3000, run_analyze=False)
@@ -337,7 +338,7 @@ async def step2_cure_promote() -> dict[str, Any]:
 
     if USE_POSTGRES:
         with psycopg.connect(DSN_A, autocommit=True) as conn_a:
-            diagnosis = orchestrator.diagnostician.diagnose_and_cure("cluster_a", conn_a)
+            diagnosis = orchestrator.diagnostician.diagnose_and_cure("cluster_a")
     else:
         diagnosis = orchestrator.diagnostician.diagnose_and_cure("cluster_a")
 
@@ -364,14 +365,14 @@ async def step3_inoculate_b() -> dict[str, Any]:
     if USE_POSTGRES:
         with psycopg.connect(DSN_B, autocommit=True) as conn_b:
             inject_correlated_wave(conn_b, 3000, run_analyze=False)
-            prodrome_b = await orchestrator.sentinel.inspect("cluster_b", conn_b)
+            prodrome_b = await orchestrator.sentinel.inspect("cluster_b")
             orchestrator._record_point("cluster_b", "+3k Prodrome", prodrome_b)
-            inoc = await orchestrator.inoculator.check_and_inoculate("cluster_b", conn_b, prodrome_b)
+            inoc = await orchestrator.inoculator.check_and_inoculate("cluster_b", prodrome_b)
     else:
         inject_correlated_wave_db("cluster_b", 3000, run_analyze=False)
         prodrome_b = await orchestrator.sentinel.inspect("cluster_b")
         orchestrator._record_point("cluster_b", "+3k Prodrome", prodrome_b)
-        inoc = await orchestrator.inoculator.check_and_inoculate("cluster_b", None, prodrome_b)
+        inoc = await orchestrator.inoculator.check_and_inoculate("cluster_b", prodrome_b)
 
     if inoc.get("inoculated"):
         orchestrator.cluster_b_inoculated = True
@@ -391,7 +392,7 @@ async def step4_storm_b() -> dict[str, Any]:
         with psycopg.connect(DSN_B, autocommit=True) as conn_b:
             inject_correlated_wave(conn_b, 15000, run_analyze=False)
             inject_correlated_wave(conn_b, 40000, run_analyze=True)
-            storm_probe = await orchestrator.sentinel.inspect("cluster_b", conn_b)
+            storm_probe = await orchestrator.sentinel.inspect("cluster_b")
     else:
         inject_correlated_wave_db("cluster_b", 15000, run_analyze=False)
         inject_correlated_wave_db("cluster_b", 40000, run_analyze=True)
@@ -420,6 +421,22 @@ async def step6_benchmark() -> dict[str, Any]:
     report = orchestrator._load_json("phase3_benchmark_report.json")
     orchestrator.benchmark_report = report
     return {"message": "10-Scenario Baseline vs. Meko benchmark completed.", "report": report}
+
+
+@app.post("/api/demo/step7-context-gate")
+async def step7_context_gate() -> dict[str, Any]:
+    """Tests Context-Aware Antibody Gates: simulates schema drift on Cluster B and verifies safe rejection."""
+    if orchestrator.active_antibody is None:
+        raise HTTPException(status_code=400, detail="Run Step 2 (Cure & Promote Antibody) first.")
+
+    drifted_ctx = simulate_schema_drift_db("cluster_b", "orders")
+    probe_b = await orchestrator.sentinel.inspect("cluster_b")
+    gate_res = await orchestrator.inoculator.check_and_inoculate("cluster_b", probe_b)
+    return {
+        "message": f"Context Gate Verified: {gate_res.get('reason', 'Schema drift blocked')}",
+        "drifted_schema_hash": drifted_ctx["schema_hash"],
+        "gate_result": gate_res,
+    }
 
 
 @app.post("/api/custom/probe-and-heal")

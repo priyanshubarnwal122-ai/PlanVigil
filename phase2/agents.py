@@ -5,13 +5,7 @@ import pglast
 from pglast import ast, visitors
 from pglast.stream import RawStream
 
-from db_runtime import (
-    apply_cure_db,
-    get_pg_stats_sample_db,
-    get_plan_total_cost_db,
-    probe_query_db,
-    rollback_cure_db,
-)
+from db_runtime import apply_cure_db, get_table_context, probe_query_db, rollback_cure_db
 from phase1.chaos_lab import TARGET_QUERY
 from phase2.meko_bridge import MekoImmuneBridge
 
@@ -38,51 +32,59 @@ def normalize_sql_ast(raw_sql: str) -> tuple[str, str]:
     return canonical_sql, ast_hash
 
 
-def get_plan_total_cost(cluster_name: str, query: str) -> float:
-    """Non-destructive EXPLAIN (FORMAT JSON) planner cost estimate."""
-    return get_plan_total_cost_db(cluster_name, query)
-
-
 class SentinelAgent:
     """Agent 1: Detects cardinality skew prodromes before full plan flips."""
 
     def __init__(self, bridge: MekoImmuneBridge) -> None:
         self.bridge = bridge
 
-    async def inspect(self, cluster_name: str, conn: Any = None) -> dict[str, Any]:
-        probe = probe_query_db(cluster_name, TARGET_QUERY.strip())
+    async def inspect(self, cluster_name: str, query: str = TARGET_QUERY) -> dict[str, Any]:
+        probe = probe_query_db(cluster_name, query, "orders")
         probe["cluster"] = cluster_name
-        probe["raw_query"] = TARGET_QUERY.strip()
+        probe["raw_query"] = query.strip()
         if probe["state"] != "HEALTHY":
             await self.bridge.write_private_telemetry(cluster_name, probe)
         return probe
 
 
 class DiagnosticianAgent:
-    """Agent 2: Inspects pg_stats correlation skew and synthesizes extended statistics cures."""
+    """Agent 2: Classifies root cause, captures schema & data distribution context, and applies surgical cures."""
 
     def __init__(self, bridge: MekoImmuneBridge) -> None:
         self.bridge = bridge
 
-    def diagnose_and_cure(self, cluster_name: str, conn: Any = None) -> dict[str, Any]:
-        stats_rows = get_pg_stats_sample_db(cluster_name)
+    def diagnose_and_cure(
+        self,
+        cluster_name: str,
+        query: str = TARGET_QUERY,
+        table_name: str = "orders",
+        columns: list[str] | None = None,
+        probe: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        cols = columns or ["tenant_id", "region_code", "status"]
+        table_ctx = get_table_context(cluster_name, table_name)
 
-        cost_before = get_plan_total_cost_db(cluster_name, TARGET_QUERY)
-        cure_sql = (
-            "CREATE STATISTICS IF NOT EXISTS stats_orders_corr (dependencies, ndistinct, mcv) "
-            "ON tenant_id, region_code, status FROM orders; "
-            "ANALYZE orders;"
-        )
-        apply_cure_db(
-            cluster_name=cluster_name,
-            stat_name="stats_orders_corr",
-            table_name="orders",
-            columns=["tenant_id", "region_code", "status"],
-            cure_sql=cure_sql,
-        )
+        # Multi-class root-cause classification
+        skew = probe.get("skew_ratio", 20.0) if probe else 20.0
+        if skew < 8.0 and len(cols) <= 1:
+            root_cause_class = "STALE_STATISTICS"
+        elif len(cols) == 1:
+            root_cause_class = "MISSING_FILTER_INDEX"
+        else:
+            root_cause_class = "CORRELATED_PREDICATE_SKEW"
 
-        cost_after = get_plan_total_cost_db(cluster_name, TARGET_QUERY)
-        post_probe = probe_query_db(cluster_name, TARGET_QUERY.strip())
+        res = apply_cure_db(
+            cluster_name,
+            table_name,
+            cols,
+            f"{table_name}_corr",
+            query,
+            root_cause_class=root_cause_class,
+        )
+        post_probe = res["post_probe"]
+        cost_drop_pct = round(
+            ((res["cost_before"] - res["cost_after"]) / max(1.0, res["cost_before"])) * 100, 1
+        )
 
         self.bridge.record_trace(
             agent="DiagnosticianAgent",
@@ -91,25 +93,34 @@ class DiagnosticianAgent:
             datapack_accessed=f"{cluster_name}_private",
             blocked_datapacks=[],
             detail={
-                "pg_stats_sample": stats_rows,
-                "planner_cost_before": round(cost_before, 2),
-                "planner_cost_after": round(cost_after, 2),
+                "root_cause_class": root_cause_class,
+                "schema_hash": table_ctx["schema_hash"],
+                "table_rows": table_ctx["table_rows"],
+                "correlated_columns": cols,
+                "planner_cost_before": res["cost_before"],
+                "planner_cost_after": res["cost_after"],
+                "cost_drop_pct": cost_drop_pct,
                 "post_cure_latency_ms": post_probe["execution_ms"],
-                "post_cure_skew": post_probe["skew_ratio"],
             },
         )
         return {
-            "table_name": "orders",
-            "correlated_columns": ["tenant_id", "region_code", "status"],
-            "cure_sql": cure_sql,
-            "cost_before": round(cost_before, 2),
-            "cost_after": round(cost_after, 2),
+            "table_name": table_name,
+            "schema_hash": table_ctx["schema_hash"],
+            "table_rows": table_ctx["table_rows"],
+            "scale_tier": table_ctx["scale_tier"],
+            "root_cause_class": root_cause_class,
+            "correlated_columns": cols,
+            "stat_name": f"{table_name}_corr",
+            "cure_sql": res["cure_sql"],
+            "cost_before": res["cost_before"],
+            "cost_after": res["cost_after"],
+            "cost_drop_pct": cost_drop_pct,
             "post_probe": post_probe,
         }
 
 
 class SanitizerAgent:
-    """Agent 3: Strips all private tenant literals via pglast and promotes verified antibodies."""
+    """Agent 3: Strips all private literals via pglast and mints a 7-Field Context-Aware Antibody."""
 
     def __init__(self, bridge: MekoImmuneBridge) -> None:
         self.bridge = bridge
@@ -122,7 +133,6 @@ class SanitizerAgent:
     ) -> dict[str, Any]:
         canonical_sql, ast_hash = normalize_sql_ast(raw_query)
 
-        # Strict privacy invariant check: zero tenant literals allowed in shared memory
         serialized_check = f"{canonical_sql} {diagnosis['cure_sql']}"
         for forbidden_literal in ("42", "AP-SOUTH", "pending", "PAYMENT_AUTH"):
             if forbidden_literal in serialized_check:
@@ -131,14 +141,33 @@ class SanitizerAgent:
         post_ms = max(0.1, diagnosis["post_probe"]["execution_ms"])
         speedup = round(pre_cure_latency_ms / post_ms, 1)
 
+        # Complete 7-Field Context-Aware Antibody Envelope
         antibody = {
+            # 1. Query fingerprint
             "ast_hash": ast_hash,
             "normalized_sql": canonical_sql,
+            # 2. Schema fingerprint
             "table_name": diagnosis["table_name"],
+            "schema_hash": diagnosis.get("schema_hash") or get_table_context("cluster_a", diagnosis["table_name"])["schema_hash"],
             "correlated_columns": diagnosis["correlated_columns"],
+            # 3. Data distribution
+            "min_rows_required": 10000,
+            "source_table_rows": diagnosis.get("table_rows", 150000),
+            "scale_tier": diagnosis.get("scale_tier", "LARGE"),
             "trigger_skew_threshold": 5.0,
+            # 4. Original problem
+            "root_cause_class": diagnosis.get("root_cause_class", "CORRELATED_PREDICATE_SKEW"),
+            # 5. Recommended cure
+            "stat_name": diagnosis.get("stat_name", "orders_corr"),
             "cure_sql": diagnosis["cure_sql"],
+            # 6. Measured improvement & cross-fleet confidence
             "verified_speedup_x": speedup,
+            "cost_drop_pct": diagnosis.get("cost_drop_pct", 90.0),
+            "confidence_score": 0.75,
+            "confirmed_clusters": ["cluster_a"],
+            # 7. Rollback condition & quarantine lifecycle
+            "max_allowed_cost_ratio": 0.90,
+            "status": "ACTIVE",
         }
         compact_memory = await self.bridge.promote_antibody(antibody)
         antibody["compact_memory"] = compact_memory
@@ -146,7 +175,7 @@ class SanitizerAgent:
 
 
 class InoculatorAgent:
-    """Agent 4: Queries Meko shared antibodies on early prodrome & runs Autoimmune Safety Guard."""
+    """Agent 4: Evaluates Quarantine, Schema Fingerprint, and Scale Gates before inoculating."""
 
     def __init__(self, bridge: MekoImmuneBridge) -> None:
         self.bridge = bridge
@@ -154,58 +183,126 @@ class InoculatorAgent:
     async def check_and_inoculate(
         self,
         cluster_name: str,
-        conn: Any,
         probe: dict[str, Any],
+        override_table_rows: int | None = None,
     ) -> dict[str, Any]:
         canonical_sql, ast_hash = normalize_sql_ast(probe["raw_query"])
         antibody = await self.bridge.search_shared_antibodies(cluster_name, ast_hash)
+        forbidden_dp = "cluster_a_private" if cluster_name == "cluster_b" else "cluster_b_private"
 
         if not antibody:
-            return {"inoculated": False, "reason": "No matching antibody in Meko"}
+            return {"inoculated": False, "gate_blocked": "NOT_FOUND", "reason": "No matching antibody in Meko"}
 
-        # Autoimmune Safety Guard: verify planner cost strictly drops; auto-rollback otherwise
-        cost_before = get_plan_total_cost_db(cluster_name, TARGET_QUERY)
-        apply_cure_db(
-            cluster_name=cluster_name,
-            stat_name="stats_orders_corr",
-            table_name=antibody["table_name"],
-            columns=antibody["correlated_columns"],
-            cure_sql=antibody["cure_sql"],
-        )
-        cost_after = get_plan_total_cost_db(cluster_name, TARGET_QUERY)
-
-        if cost_after >= cost_before:
-            rollback_cure_db(cluster_name=cluster_name, stat_name="stats_orders_corr", table_name="orders")
+        # Gate 1: Quarantine Check
+        if antibody.get("status") == "QUARANTINED":
             self.bridge.record_trace(
                 agent="InoculatorAgent",
                 cluster=cluster_name,
-                action="AUTOIMMUNE_ROLLBACK",
+                action="BLOCKED_QUARANTINED_ANTIBODY",
                 datapack_accessed="fleet_antibodies",
-                blocked_datapacks=["cluster_a_private"],
-                detail={"cost_before": cost_before, "cost_after": cost_after},
+                blocked_datapacks=[forbidden_dp],
+                detail={"ast_hash": ast_hash, "status": "QUARANTINED"},
             )
-            return {"inoculated": False, "reason": "Autoimmune Guard rolled back non-beneficial cure"}
+            return {
+                "inoculated": False,
+                "gate_blocked": "QUARANTINED",
+                "reason": f"Antibody {ast_hash} is QUARANTINED due to prior rollback.",
+            }
 
-        post_probe = probe_query_db(cluster_name, TARGET_QUERY.strip())
+        # Gate 2: Schema Fingerprint Compatibility Check
+        local_ctx = get_table_context(cluster_name, antibody["table_name"])
+        expected_schema = antibody.get("schema_hash")
+        if expected_schema and local_ctx["schema_hash"] != expected_schema:
+            self.bridge.record_trace(
+                agent="InoculatorAgent",
+                cluster=cluster_name,
+                action="REJECTED_SCHEMA_MISMATCH",
+                datapack_accessed="fleet_antibodies",
+                blocked_datapacks=[forbidden_dp],
+                detail={
+                    "ast_hash": ast_hash,
+                    "expected_schema_hash": expected_schema,
+                    "local_schema_hash": local_ctx["schema_hash"],
+                },
+            )
+            return {
+                "inoculated": False,
+                "gate_blocked": "SCHEMA_MISMATCH",
+                "reason": f"Schema mismatch ({local_ctx['schema_hash']} != {expected_schema}) — transfer blocked safely.",
+            }
+
+        # Gate 3: Data Distribution / Table Scale Check
+        effective_rows = override_table_rows if override_table_rows is not None else local_ctx["table_rows"]
+        min_rows = int(antibody.get("min_rows_required", 10000))
+        if effective_rows < min_rows:
+            self.bridge.record_trace(
+                agent="InoculatorAgent",
+                cluster=cluster_name,
+                action="SKIPPED_SMALL_SCALE",
+                datapack_accessed="fleet_antibodies",
+                blocked_datapacks=[forbidden_dp],
+                detail={
+                    "ast_hash": ast_hash,
+                    "table_rows": effective_rows,
+                    "min_rows_required": min_rows,
+                },
+            )
+            return {
+                "inoculated": False,
+                "gate_blocked": "SMALL_SCALE",
+                "reason": f"Table has {effective_rows} rows (< {min_rows} threshold) — Seq Scan is faster.",
+            }
+
+        # Apply Cure & Check Rollback Condition
+        res = apply_cure_db(
+            cluster_name,
+            antibody["table_name"],
+            antibody["correlated_columns"],
+            antibody.get("stat_name", "orders_corr"),
+            probe["raw_query"],
+            root_cause_class=antibody.get("root_cause_class", "CORRELATED_PREDICATE_SKEW"),
+        )
+
+        max_ratio = float(antibody.get("max_allowed_cost_ratio", 0.90))
+        if res["cost_after"] > res["cost_before"] * max_ratio:
+            rollback_cure_db(cluster_name, antibody["table_name"], antibody.get("stat_name", "orders_corr"))
+            await self.bridge.update_antibody_confidence(ast_hash, cluster_name, succeeded=False)
+            return {
+                "inoculated": False,
+                "gate_blocked": "AUTOIMMUNE_ROLLBACK",
+                "reason": f"Rollback condition tripped ({res['cost_after']} > {res['cost_before'] * max_ratio:.1f}); antibody quarantined.",
+            }
+
+        cost_drop_pct = round(((res["cost_before"] - res["cost_after"]) / max(1.0, res["cost_before"])) * 100, 1)
+        updated_ab = await self.bridge.update_antibody_confidence(
+            ast_hash, cluster_name, succeeded=True, cost_drop_pct=cost_drop_pct
+        )
+
+        post_probe = res["post_probe"]
         self.bridge.record_trace(
             agent="InoculatorAgent",
             cluster=cluster_name,
             action="PREEMPTIVE_INOCULATION_APPLIED",
             datapack_accessed="fleet_antibodies",
-            blocked_datapacks=["cluster_a_private"],
+            blocked_datapacks=[forbidden_dp],
             detail={
                 "ast_hash": ast_hash,
-                "canonical_sql": canonical_sql,
-                "cost_before": round(cost_before, 2),
-                "cost_after": round(cost_after, 2),
-                "post_inoculation_skew": post_probe["skew_ratio"],
+                "schema_hash": local_ctx["schema_hash"],
+                "root_cause_class": antibody.get("root_cause_class"),
+                "cost_before": res["cost_before"],
+                "cost_after": res["cost_after"],
+                "cost_drop_pct": cost_drop_pct,
+                "new_confidence": updated_ab["confidence_score"] if updated_ab else 0.95,
                 "post_inoculation_latency_ms": post_probe["execution_ms"],
             },
         )
         return {
             "inoculated": True,
             "ast_hash": ast_hash,
-            "cost_before": round(cost_before, 2),
-            "cost_after": round(cost_after, 2),
+            "schema_hash": local_ctx["schema_hash"],
+            "cost_before": res["cost_before"],
+            "cost_after": res["cost_after"],
+            "cost_drop_pct": cost_drop_pct,
+            "confidence_score": updated_ab["confidence_score"] if updated_ab else 0.95,
             "post_probe": post_probe,
         }
