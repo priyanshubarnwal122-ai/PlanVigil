@@ -1,0 +1,28 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Frontend dependencies and build output
+frontend/node_modules/
+frontend/dist/
+
+# Local runtime databases
+local_clusters/
+*.db
+*.sqlite
+*.sqlite3
+
+# Generated run reports
+phase1_baseline_report.json
+phase2_immune_report.json
+phase2_meko_audit.json
+phase3_benchmark_report.json
+phase3_benchmark_results.csv
+phase3_governance_report.json

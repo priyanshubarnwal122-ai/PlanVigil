@@ -1,0 +1,61 @@
+services:
+  cluster_a_pg:
+    image: postgres:17
+    container_name: planvigil-cluster-a
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: planvigil
+      POSTGRES_DB: orders_db
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - compute_query_id=on
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db/init_schema.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d orders_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  cluster_b_pg:
+    image: postgres:17
+    container_name: planvigil-cluster-b
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: planvigil
+      POSTGRES_DB: orders_db
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - compute_query_id=on
+    ports:
+      - "5434:5432"
+    volumes:
+      - ./db/init_schema.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d orders_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  cluster_yb:
+    image: yugabytedb/yugabyte:2026.1.3.3-b3
+    container_name: planvigil-yugabyte
+    command: ["bin/yugabyted", "start", "--background=false"]
+    ports:
+      - "5433:5433"
+      - "15433:15433"
+    healthcheck:
+      test:
+        ["CMD-SHELL", "bin/ysqlsh -h $$(hostname) -U yugabyte -d yugabyte -c 'select 1' || exit 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 25s

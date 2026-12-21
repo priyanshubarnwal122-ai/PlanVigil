@@ -1,0 +1,22 @@
+[project]
+name = "planvigil"
+version = "0.1.0"
+description = "Reproducible query-plan regression lab with Meko MCP connectivity"
+requires-python = ">=3.11"
+dependencies = [
+    "psycopg[binary]>=3.2.0",
+    "mcp>=1.9.0",
+    "httpx>=0.28.0",
+    "python-dotenv>=1.0.1",
+    "rich>=13.9.0",
+    "pglast>=6.2",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["phase1*", "phase2*", "phase3*", "phase4*"]
